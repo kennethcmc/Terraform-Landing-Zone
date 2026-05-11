@@ -1,0 +1,280 @@
+name: lzazu-multi-env-$(Date:yyyyMMdd)$(Rev:.r)
+
+# Disable YAML PR trigger; use branch policy build validation for Azure Repos
+pr: none
+
+trigger:
+  branches:
+    include:
+      - dev
+      - uat
+      - main
+  paths:
+    include:
+      - environments/landing-zone-azure/hub/**
+      - modules/core/**
+      - modules/identity/**
+      - .azuredevops/**
+
+pool:
+  vmImage: ubuntu-latest
+
+
+
+# Top-level variables block
+variables:
+- name: TF_VERSION
+  value: '1.14.0'
+- name: TF_IN_AUTOMATION
+  value: 'true'
+- name: TF_INPUT
+  value: 'false'
+- name: TF_PLUGIN_CACHE_DIR
+  value: '$(Pipeline.Workspace)/.terraform.d/plugin-cache'
+
+# Conditional blocks (must be at same level as variables:)
+- ${{ if eq(variables['Build.Reason'], 'PullRequest') }}:
+  - name: ENV_NAME
+    value: 'dev'
+  - group: 'Terraform-LandingZone-Dev'
+  - group: 'Terraform-LandingZone-Dev-Secrets'
+
+- ${{ if eq(variables['Build.SourceBranch'], 'refs/heads/dev') }}:
+  - name: ENV_NAME
+    value: 'dev'
+  - group: 'Terraform-LandingZone-Dev'
+  - group: 'Terraform-LandingZone-Dev-Secrets'
+
+- ${{ if eq(variables['Build.SourceBranch'], 'refs/heads/uat') }}:
+  - name: ENV_NAME
+    value: 'uat'
+  - group: 'Terraform-LandingZone-UAT'
+  - group: 'Terraform-LandingZone-UAT-Secrets'
+
+- ${{ if eq(variables['Build.SourceBranch'], 'refs/heads/main') }}:
+  - name: ENV_NAME
+    value: 'prod'
+  - group: 'Terraform-LandingZone-Prod'
+  - group: 'Terraform-LandingZone-Prod-Secrets'
+
+
+
+stages:
+# ===========================
+# PR Validation (Dev only)
+# ===========================
+- stage: Plan_PR
+  displayName: "Terraform Plan (PR)"
+  condition: and(eq(variables['Build.Reason'], 'PullRequest'), eq(variables['System.PullRequest.TargetBranch'], 'refs/heads/dev'))
+  jobs:
+    - job: planPR
+      steps:
+        - checkout: self
+        - script: |
+            echo "ENV_NAME = $(ENV_NAME)"
+            echo "Build.Reason = $(Build.Reason)"
+            echo "Build.SourceBranch = $(Build.SourceBranch)"
+          displayName: "Debug Variables"
+        - task: AzureCLI@2
+          displayName: "Terraform Plan PR (Dev)"
+          inputs:
+            azureSubscription: $(AZURE_SUBSCRIPTION)
+            scriptType: bash
+            scriptLocation: inlineScript
+            inlineScript: |
+              set -euo pipefail
+              az account show -o table
+
+              # Install Terraform
+              mkdir -p "$(Pipeline.Workspace)/.terraform.d/plugin-cache"
+              curl -fsSL "https://releases.hashicorp.com/terraform/${TF_VERSION}/terraform_${TF_VERSION}_linux_amd64.zip" -o tf.zip
+              sudo unzip -o tf.zip -d /usr/local/bin
+              rm tf.zip
+              terraform -version
+
+              # Terraform commands
+              cd environments/landing-zone-azure/hub
+              terraform init -input=false -lock-timeout=300s -backend-config="backend-dev.conf"
+              terraform fmt -check
+              terraform validate
+              terraform plan -input=false -lock-timeout=300s -var-file="dev.tfvars" -out tfplan.pr.plan
+              terraform show -no-color tfplan.pr.plan > tfplan.pr.txt
+          env:
+            TF_VAR_subscription_id: $(subscription_id)
+            TF_VAR_tenant_id: $(tenant_id)
+            TF_VAR_ado_sp_object_id: $(ado_sp_object_id)
+            TF_VAR_vm_admin_username: $(vm_admin_username)
+            TF_VAR_vm_admin_password: $(vm-admin-password)
+            TF_VAR_vpn_shared_key_gcp_1: $(vpn-shared-key-gcp-1)
+            TF_VAR_vpn_shared_key_gcp_2: $(vpn-shared-key-gcp-2)
+            TF_VAR_vpn_shared_key_asa: $(vpn-shared-key-asa)
+
+        - publish: environments/landing-zone-azure/hub/tfplan.pr.txt
+          artifact: tfplan-pr
+          displayName: "Publish PR Plan"
+# ===========================
+# Plan Stage
+# ===========================
+- stage: Plan
+  displayName: "Terraform Plan (${{ variables.ENV_NAME }})"
+  condition: ne(variables['Build.Reason'], 'PullRequest')
+  jobs:
+    - job: terraformPlan
+      steps:
+        - checkout: self
+        - script: |
+            echo "ENV_NAME = $(ENV_NAME)"
+            echo "Build.Reason = $(Build.Reason)"
+            echo "Build.SourceBranch = $(Build.SourceBranch)"
+          displayName: "Debug Variables"
+        - task: AzureCLI@2
+          displayName: "Terraform Plan" 
+          inputs:
+            azureSubscription: $(AZURE_SUBSCRIPTION)
+            scriptType: bash
+            scriptLocation: inlineScript
+            inlineScript: |
+              set -euo pipefail
+              az account show -o table
+
+              # Install Terraform
+              mkdir -p "$(Pipeline.Workspace)/.terraform.d/plugin-cache"
+              curl -fsSL "https://releases.hashicorp.com/terraform/${TF_VERSION}/terraform_${TF_VERSION}_linux_amd64.zip" -o tf.zip
+              sudo unzip -o tf.zip -d /usr/local/bin
+              rm tf.zip
+              terraform -version
+
+              # Terraform commands
+              cd environments/landing-zone-azure/hub
+              terraform init -input=false -lock-timeout=300s -backend-config="backend-$(ENV_NAME).conf"
+              terraform fmt -check
+              terraform validate
+              terraform plan -input=false -lock-timeout=300s -var-file="$(ENV_NAME).tfvars" -out tfplan.$(ENV_NAME).plan
+              terraform show -no-color tfplan.$(ENV_NAME).plan > tfplan.$(ENV_NAME).txt
+          env:
+            TF_VAR_subscription_id: $(subscription_id)
+            TF_VAR_tenant_id: $(tenant_id)
+            TF_VAR_ado_sp_object_id: $(ado_sp_object_id)
+            TF_VAR_vm_admin_username: $(vm_admin_username)
+            TF_VAR_vm_admin_password: $(vm-admin-password)
+            TF_VAR_vpn_shared_key_gcp_1: $(vpn-shared-key-gcp-1)
+            TF_VAR_vpn_shared_key_gcp_2: $(vpn-shared-key-gcp-2)
+            TF_VAR_vpn_shared_key_asa: $(vpn-shared-key-asa)
+
+        - publish: environments/landing-zone-azure/hub/tfplan.$(ENV_NAME).plan
+          artifact: tfplan-$(ENV_NAME)
+          displayName: "Publish plan"
+
+        - publish: environments/landing-zone-azure/hub/tfplan.$(ENV_NAME).txt
+          artifact: tfplan-$(ENV_NAME)-text
+          displayName: "Publish Plan Text"
+# ===========================
+# Apply Stage (Approval Required) 
+# ===========================
+- stage: Apply
+  displayName: "Apply (${{ variables.ENV_NAME }})"
+  dependsOn: Plan
+  condition: and(succeeded('Plan'), ne(variables['Build.Reason'], 'PullRequest'))
+  jobs:
+    - deployment: applyTerraform
+      displayName: "Terraform Apply"
+      environment: 'lz-azure-${{ variables.ENV_NAME }}'   # Configure approvals in Environments
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+              - checkout: self
+              - script: |
+                  echo "ENV_NAME = $(ENV_NAME)"
+                  echo "Build.Reason = $(Build.Reason)"
+                  echo "Build.SourceBranch = $(Build.SourceBranch)"
+                displayName: "Debug Variables"
+              - download: current
+                artifact: tfplan-${{ variables.ENV_NAME }}
+                displayName: "Download Approved Plan"              
+              - task: AzureCLI@2
+                displayName: "Apply Approved Plan"
+                inputs:
+                  azureSubscription: $(AZURE_SUBSCRIPTION)
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  inlineScript: |
+                    set -euo pipefail
+                    az account show -o table
+
+                    # Install Terraform
+                    mkdir -p "$(Pipeline.Workspace)/.terraform.d/plugin-cache"
+                    curl -fsSL "https://releases.hashicorp.com/terraform/${TF_VERSION}/terraform_${TF_VERSION}_linux_amd64.zip" -o tf.zip
+                    sudo unzip -o tf.zip -d /usr/local/bin
+                    rm tf.zip
+                    terraform -version
+                    #ls -la environments/landing-zone-azure-dev/hub
+                    #ls -la "$(Pipeline.Workspace)/tfplan-dev"
+
+                    # Terraform commands
+                    cd environments/landing-zone-azure/hub
+                    terraform init -input=false -lock-timeout=300s -backend-config="backend-$(ENV_NAME).conf"
+                    terraform apply -input=false -auto-approve "$(Pipeline.Workspace)/tfplan-$(ENV_NAME)/tfplan.$(ENV_NAME).plan"
+                env:
+                  TF_VAR_subscription_id: $(subscription_id)
+                  TF_VAR_tenant_id: $(tenant_id)
+                  TF_VAR_ado_sp_object_id: $(ado_sp_object_id)
+                  TF_VAR_vm_admin_username: $(vm_admin_username)
+                  TF_VAR_vm_admin_password: $(vm-admin-password)
+                  TF_VAR_vpn_shared_key_gcp_1: $(vpn-shared-key-gcp-1)
+                  TF_VAR_vpn_shared_key_gcp_2: $(vpn-shared-key-gcp-2)
+                  TF_VAR_vpn_shared_key_asa: $(vpn-shared-key-asa)
+# ===========================
+# Destroy UAT (approval required)
+# ===========================
+#- stage: Destroy_UAT
+#  displayName: "Terraform Destroy UAT (approval required)"
+#  dependsOn: Plan_Dev
+#  condition: and(eq(variables['Build.SourceBranch'], 'refs/heads/main'),
+#                 ne(variables['Build.Reason'], 'PullRequest'))
+#  jobs:
+#    - deployment: destroyuat
+#      displayName: "Terraform destroy UAT"
+#      environment: 'lz-azure-uat'   # Approval required
+#      strategy:
+#        runOnce:
+#          deploy:
+#            steps:
+#              - checkout: self
+#              - script: |
+#                  echo "Copying common Terraform files..."
+#                  cp environments/common/hub/*.tf environments/landing-zone-azure-uat/hub/
+#                displayName: 'Copy common files'
+#              - task: AzureCLI@2
+#                displayName: "Terraform destroy UAT"
+#                inputs:
+#                  azureSubscription: 'AzureRM-landingzone-dev-sc'
+#                  scriptType: bash
+#                  scriptLocation: inlineScript
+#                  inlineScript: |
+#                    set -euo pipefail
+#                    az account show -o table
+#
+#                    mkdir -p "$(Pipeline.Workspace)/.terraform.d/plugin-cache"
+#                    curl -fsSL "https://releases.hashicorp.com/terraform/${TF_VERSION}/terraform_${TF_VERSION}_linux_amd64.zip" -o tf.zip
+#                    sudo unzip -o tf.zip -d /usr/local/bin
+#                    rm tf.zip
+#                    terraform -version
+#
+#                    cd environments/landing-zone-azure-uat/hub
+#                    terraform init -input=false -lock-timeout=300s
+#                    terraform destroy -input=false -auto-approve \
+#                      -target=module.vm_nsg \
+#                      -target=module.win_vm_test \
+#               env:
+#                 TF_VAR_subscription_id: $(subscription_id)
+#                 TF_VAR_tenant_id: $(tenant_id)
+#                 TF_VAR_ado_sp_object_id: $(ado_sp_object_id)
+#                 TF_VAR_vm_admin_username: $(vm_admin_username)
+#                 TF_VAR_vm_admin_password: $(vm_admin_password)
+#                 TF_VAR_vpn_shared_key_gcp_1: $(vpn_shared_key_gcp_1)
+#                 TF_VAR_vpn_shared_key_gcp_2: $(vpn_shared_key_gcp_2)
+#                 TF_VAR_vpn_shared_key_asa: $(vpn_shared_key_asa)
+
+
+# End of Line  

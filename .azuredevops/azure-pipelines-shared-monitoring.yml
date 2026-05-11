@@ -1,0 +1,125 @@
+# .azuredevops/azure-pipelines-shared-monitoring.yml
+name: lzazu-shared-monitoring-$(Date:yyyyMMdd)$(Rev:.r)
+
+# Trigger only when you commit to dev and only if shared-monitoring code (or this YAML) changed
+trigger:
+  branches:
+    include:
+      - dev
+  paths:
+    include:
+      - environments/shared-monitoring/**
+      - modules/monitoring/**
+      - .azuredevops/azure-pipelines-shared-monitoring.yml
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  # Terraform runner defaults
+  - name: TF_VERSION
+    value: '1.14.0'
+  - name: TF_IN_AUTOMATION
+    value: 'true'
+  - name: TF_INPUT
+    value: 'false'
+  - name: TF_PLUGIN_CACHE_DIR
+    value: '$(Pipeline.Workspace)/.terraform.d/plugin-cache'
+
+  # Always load a dedicated variable group for shared/global monitoring ONLY
+  - group: 'Terraform-LandingZone-SharedMonitoring'
+  - name: SHARED_ENV_NAME
+    value: 'global'
+
+stages:
+# ===========================
+# Plan Stage — Shared Monitoring
+# ===========================
+- stage: Plan_SharedMonitoring
+  displayName: "Terraform Plan (Shared Monitoring)"
+  jobs:
+    - job: plan_shared
+      displayName: "Plan Shared Monitoring"
+      steps:
+        - checkout: self
+        - script: |
+            echo "Shared env label: $(SHARED_ENV_NAME)"
+          displayName: "Debug Variables"
+
+        - task: AzureCLI@2
+          displayName: "Terraform Plan (shared-monitoring)"
+          inputs:
+            azureSubscription: $(AZURE_SUBSCRIPTION)   
+            scriptType: bash
+            scriptLocation: inlineScript
+            inlineScript: |
+              set -euo pipefail
+              az account show -o table
+
+              # Install Terraform
+              mkdir -p "$(Pipeline.Workspace)/.terraform.d/plugin-cache"
+              curl -fsSL "https://releases.hashicorp.com/terraform/${TF_VERSION}/terraform_${TF_VERSION}_linux_amd64.zip" -o tf.zip
+              sudo unzip -o tf.zip -d /usr/local/bin
+              rm tf.zip
+              terraform -version
+
+              # Terraform commands
+              cd environments/shared-monitoring
+              terraform init -input=false -lock-timeout=300s -backend-config="backend-shared.conf"
+              terraform fmt -check
+              terraform validate
+              terraform plan -input=false -lock-timeout=300s -var-file="global.tfvars" -out tfplan.shared.plan
+              terraform show -no-color tfplan.shared.plan > tfplan.shared.txt
+          env:
+            TF_VAR_subscription_id: $(subscription_id)
+
+        - publish: environments/shared-monitoring/tfplan.shared.plan
+          artifact: tfplan-shared
+          displayName: "Publish Shared Plan"
+        - publish: environments/shared-monitoring/tfplan.shared.txt
+          artifact: tfplan-shared-text
+          displayName: "Publish Shared Plan (Text)"
+
+# ===========================
+# Apply Stage — Shared Monitoring (Approval)
+# ===========================
+- stage: Apply_SharedMonitoring
+  displayName: "Apply (Shared Monitoring)"
+  dependsOn: Plan_SharedMonitoring
+  condition: succeeded('Plan_SharedMonitoring')
+  jobs:
+    - deployment: apply_shared
+      displayName: "Terraform Apply (Shared Monitoring)"
+      environment: 'lz-azure-shared'   
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+              - checkout: self
+              - script: |
+                  echo "ENV_NAME = $(ENV_NAME)"
+                displayName: "Debug Variables"
+              - download: current
+                artifact: tfplan-shared
+                displayName: "Download Approved Plan"
+              - task: AzureCLI@2
+                displayName: "Apply Shared Monitoring Plan"
+                inputs:
+                  azureSubscription: $(AZURE_SUBSCRIPTION)
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  inlineScript: |
+                    set -euo pipefail
+                    az account show -o table
+
+                    mkdir -p "$(Pipeline.Workspace)/.terraform.d/plugin-cache"
+                    curl -fsSL "https://releases.hashicorp.com/terraform/${TF_VERSION}/terraform_${TF_VERSION}_linux_amd64.zip" -o tf.zip
+                    sudo unzip -o tf.zip -d /usr/local/bin
+                    rm tf.zip
+                    terraform -version
+
+                    cd environments/shared-monitoring
+                    terraform init -input=false -lock-timeout=300s -backend-config="backend-shared.conf"
+                    terraform apply -input=false -auto-approve "$(Pipeline.Workspace)/tfplan-shared/tfplan.shared.plan"
+                env:
+                  TF_VAR_subscription_id: $(subscription_id)
